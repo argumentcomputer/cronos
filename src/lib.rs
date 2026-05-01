@@ -12,6 +12,7 @@ use terminal_size::{Width, terminal_size};
 
 static STREAMING: AtomicBool = AtomicBool::new(false);
 static STREAM_FIRST: AtomicBool = AtomicBool::new(true);
+static RAM: AtomicBool = AtomicBool::new(false);
 
 /// Toggle streaming mode. When enabled, every `clock(tag)` call that
 /// completes a run prints `[cronos] <tag>: <duration>` to stderr, in
@@ -23,9 +24,35 @@ pub fn set_streaming(enabled: bool) {
     }
 }
 
+/// Toggle RAM tracking. When enabled, every `clock(tag)` samples
+/// `/proc/self/status` (Linux only) so streaming output and the [`print`]
+/// timeline include net RSS deltas and the running peak per stage.
+///
+/// Off by default — sampling adds a `read()` per clock call.
+pub fn set_ram(enabled: bool) {
+    RAM.store(enabled, AtomicOrdering::Relaxed);
+}
+
+/// Snapshot of process resident-set size, in kilobytes.
+///
+/// `current` is `VmRSS` (live RSS at sample time); `peak` is `VmHWM` (the
+/// highest RSS the process has reached since it started). Both are zero on
+/// non-Linux platforms — there's no portable equivalent of `/proc/self/status`
+/// and the Aiur benchmarks we care about run on Linux.
+#[derive(Clone, Copy, Default)]
+struct RssSample {
+    current_kb: u64,
+    peak_kb: u64,
+}
+
 enum Run {
-    Started(Instant),
-    Finished(Instant, Instant),
+    Started(Instant, RssSample),
+    Finished {
+        start: Instant,
+        end: Instant,
+        start_rss: RssSample,
+        end_rss: RssSample,
+    },
 }
 
 #[derive(Default)]
@@ -76,28 +103,109 @@ fn get_experiment() -> MutexGuard<'static, Experiment> {
 pub fn clock(tag: impl AsRef<str>) {
     let mut experiment = get_experiment();
     let now = Instant::now();
+    let rss = if RAM.load(AtomicOrdering::Relaxed) {
+        read_rss()
+    } else {
+        RssSample::default()
+    };
     if experiment.start.is_none() {
         experiment.start = Some(now);
     }
     let tag = tag.as_ref();
     if let Some(run) = experiment.runs.get_mut(tag) {
         match run {
-            Run::Finished(..) => panic!("{tag} is already finished."),
-            Run::Started(start) => {
+            Run::Finished { .. } => panic!("{tag} is already finished."),
+            Run::Started(start, start_rss) => {
                 let duration_ns = (now - *start).as_nanos();
-                *run = Run::Finished(*start, now);
+                let start_rss = *start_rss;
+                let start_instant = *start;
+                *run = Run::Finished {
+                    start: start_instant,
+                    end: now,
+                    start_rss,
+                    end_rss: rss,
+                };
                 if STREAMING.load(AtomicOrdering::Relaxed) {
                     let prefix = if STREAM_FIRST.swap(false, AtomicOrdering::Relaxed) {
                         "\n"
                     } else {
                         ""
                     };
-                    eprintln!("{prefix}[cronos] {tag}: {}", format_duration(duration_ns));
+                    eprintln!(
+                        "{prefix}[cronos] {tag}: {}{}",
+                        format_duration(duration_ns),
+                        format_rss_delta(start_rss, rss),
+                    );
                 }
             }
         }
     } else {
-        experiment.runs.insert(tag.to_string(), Run::Started(now));
+        experiment.runs.insert(tag.to_string(), Run::Started(now, rss));
+    }
+}
+
+/// Sample current and peak RSS from `/proc/self/status`. Returns zeros on
+/// non-Linux platforms or if the file isn't readable.
+#[cfg(target_os = "linux")]
+fn read_rss() -> RssSample {
+    let Ok(s) = std::fs::read_to_string("/proc/self/status") else {
+        return RssSample::default();
+    };
+    let mut sample = RssSample::default();
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            sample.current_kb = parse_kb(rest);
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            sample.peak_kb = parse_kb(rest);
+        }
+    }
+    sample
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_rss() -> RssSample {
+    RssSample::default()
+}
+
+#[cfg(target_os = "linux")]
+fn parse_kb(s: &str) -> u64 {
+    s.trim()
+        .split_ascii_whitespace()
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+/// `12.30 GiB` style units; input in kilobytes.
+#[allow(clippy::cast_precision_loss)]
+fn format_bytes(kb: u64) -> String {
+    let kb_f = kb as f64;
+    if kb < 1024 {
+        format!("{kb_f:.2} KiB")
+    } else if kb < 1024 * 1024 {
+        format!("{:.2} MiB", kb_f / 1024.0)
+    } else {
+        format!("{:.2} GiB", kb_f / (1024.0 * 1024.0))
+    }
+}
+
+/// Signed delta between two RSS readings, formatted with a leading sign.
+#[allow(clippy::cast_possible_wrap)]
+fn format_signed_kb(start_kb: u64, end_kb: u64) -> String {
+    let delta = (end_kb as i64) - (start_kb as i64);
+    let sign = if delta >= 0 { "+" } else { "-" };
+    let mag = delta.unsigned_abs();
+    format!("{sign}{}", format_bytes(mag))
+}
+
+/// Per-clock RSS suffix for streaming output: `  ── RAM Δ +X peak Y`. Empty
+/// when no sample is available (RAM tracking disabled or non-Linux).
+fn format_rss_delta(start: RssSample, end: RssSample) -> String {
+    let column = format_rss_column(start, end);
+    if column.is_empty() {
+        String::new()
+    } else {
+        format!("  ── {column}")
     }
 }
 
@@ -127,6 +235,8 @@ struct RunStats<'a> {
     duration_ns: u128,
     duration_fmt: String,
     duration_fmt_len: usize,
+    start_rss: RssSample,
+    end_rss: RssSample,
 }
 
 /// Prints a visual timeline of all completed experiment runs to the terminal.
@@ -172,11 +282,19 @@ pub fn print() {
     let mut experiment_end = experiment_start;
     let mut biggest_tag_len = 0;
     let mut biggest_duration_fmt_len = 0;
+    let mut max_peak_kb: u64 = 0;
+    let mut any_rss = false;
     let mut finished_runs = Vec::with_capacity(experiment.runs.len());
     for (tag, run) in &experiment.runs {
         let tag_len = tag.chars().count();
         biggest_tag_len = biggest_tag_len.max(tag_len);
-        let Run::Finished(start, end) = run else {
+        let Run::Finished {
+            start,
+            end,
+            start_rss,
+            end_rss,
+        } = run
+        else {
             panic!("{tag} is not finished.");
         };
         if end > &experiment_end {
@@ -186,6 +304,10 @@ pub fn print() {
         let duration_fmt = format_duration(duration_ns);
         let duration_fmt_len = duration_fmt.chars().count();
         biggest_duration_fmt_len = biggest_duration_fmt_len.max(duration_fmt_len);
+        max_peak_kb = max_peak_kb.max(end_rss.peak_kb);
+        if end_rss.peak_kb != 0 || end_rss.current_kb != 0 || start_rss.current_kb != 0 {
+            any_rss = true;
+        }
         let stats = RunStats {
             tag,
             tag_len,
@@ -193,6 +315,8 @@ pub fn print() {
             duration_ns,
             duration_fmt,
             duration_fmt_len,
+            start_rss: *start_rss,
+            end_rss: *end_rss,
         };
         finished_runs.push(stats);
     }
@@ -209,6 +333,11 @@ pub fn print() {
         duration_ns: experiment_duration_ns,
         duration_fmt: experiment_duration_fmt,
         duration_fmt_len: experiment_duration_fmt_len,
+        start_rss: RssSample::default(),
+        end_rss: RssSample {
+            current_kb: 0,
+            peak_kb: max_peak_kb,
+        },
     });
     finished_runs.sort_by(|a, b| {
         if a.to_start_ns < b.to_start_ns {
@@ -220,23 +349,14 @@ pub fn print() {
         }
     });
 
-    // Finally print the duration bars
+    // Print the duration bars first — same layout as before, no RAM column.
     let width = // Consider the vertical pipe that separates tags and durations
         (terminal_width as usize).saturating_sub(biggest_tag_len + biggest_duration_fmt_len + 1);
     let width_u128 = width as u128;
     let transform = |x: u128| (x * width_u128).div_ceil(experiment_duration_ns);
-    for run in finished_runs {
-        let RunStats {
-            tag,
-            tag_len,
-            to_start_ns,
-            duration_ns,
-            duration_fmt,
-            duration_fmt_len,
-        } = run;
-
-        let bar_pos = usize::try_from(transform(to_start_ns)).unwrap();
-        let bar_len = usize::try_from(transform(duration_ns)).unwrap();
+    for run in &finished_runs {
+        let bar_pos = usize::try_from(transform(run.to_start_ns)).unwrap();
+        let bar_len = usize::try_from(transform(run.duration_ns)).unwrap();
 
         let bar = match bar_len {
             0 => "│".to_string(),
@@ -245,17 +365,133 @@ pub fn print() {
         };
 
         println!(
-            "{tag}{}│{duration_fmt}{}{}{bar}",
-            " ".repeat(biggest_tag_len - tag_len),
-            " ".repeat(biggest_duration_fmt_len - duration_fmt_len),
+            "{}{}│{}{}{}{bar}",
+            run.tag,
+            " ".repeat(biggest_tag_len - run.tag_len),
+            run.duration_fmt,
+            " ".repeat(biggest_duration_fmt_len - run.duration_fmt_len),
             " ".repeat(bar_pos.saturating_sub(1)),
+        );
+    }
+
+    // RAM stats go in a separate block below the timeline, in the same row
+    // order, so the bars stay legible.
+    if any_rss {
+        print_ram_stats(&finished_runs, biggest_tag_len, max_peak_kb);
+    }
+}
+
+fn print_ram_stats(runs: &[RunStats<'_>], biggest_tag_len: usize, max_peak_kb: u64) {
+    let mut delta_fmts = Vec::with_capacity(runs.len());
+    let mut peak_fmts = Vec::with_capacity(runs.len());
+    let mut biggest_delta_len = 0;
+    for run in runs {
+        let (delta, peak) = if run.tag.is_empty() {
+            // Summary row: no per-stage delta, just the run-wide peak.
+            (
+                String::new(),
+                format!("peak {}", format_bytes(max_peak_kb)),
+            )
+        } else {
+            (
+                format!(
+                    "Δ {}",
+                    format_signed_kb(run.start_rss.current_kb, run.end_rss.current_kb),
+                ),
+                format!("peak {}", format_bytes(run.end_rss.peak_kb)),
+            )
+        };
+        biggest_delta_len = biggest_delta_len.max(delta.chars().count());
+        delta_fmts.push(delta);
+        peak_fmts.push(peak);
+    }
+
+    println!();
+    println!("RAM:");
+    for (run, (delta, peak)) in runs.iter().zip(delta_fmts.iter().zip(peak_fmts.iter())) {
+        println!(
+            "  {}{}  {}{}  {peak}",
+            run.tag,
+            " ".repeat(biggest_tag_len - run.tag_len),
+            delta,
+            " ".repeat(biggest_delta_len - delta.chars().count()),
         );
     }
 }
 
+/// Compact RSS column for the timeline: `RAM Δ +1.70 GiB peak 12.34 GiB`.
+/// Empty when no RSS data was captured (non-Linux).
+fn format_rss_column(start: RssSample, end: RssSample) -> String {
+    if start.current_kb == 0 && end.current_kb == 0 && end.peak_kb == 0 {
+        return String::new();
+    }
+    format!(
+        "RAM Δ {} peak {}",
+        format_signed_kb(start.current_kb, end.current_kb),
+        format_bytes(end.peak_kb),
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_duration;
+    use super::{
+        RssSample, format_bytes, format_duration, format_rss_column, format_rss_delta,
+        format_signed_kb,
+    };
+
+    #[test]
+    fn test_format_bytes() {
+        assert_eq!(format_bytes(0), "0.00 KiB");
+        assert_eq!(format_bytes(512), "512.00 KiB");
+        assert_eq!(format_bytes(2048), "2.00 MiB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.00 GiB");
+    }
+
+    #[test]
+    fn test_format_signed_kb() {
+        assert_eq!(format_signed_kb(0, 0), "+0.00 KiB");
+        assert_eq!(format_signed_kb(1024, 3072), "+2.00 MiB");
+        assert_eq!(format_signed_kb(3072, 1024), "-2.00 MiB");
+    }
+
+    #[test]
+    fn test_format_rss_delta_empty_on_zero_sample() {
+        assert_eq!(
+            format_rss_delta(RssSample::default(), RssSample::default()),
+            ""
+        );
+    }
+
+    #[test]
+    fn test_format_rss_delta_renders() {
+        let s = format_rss_delta(
+            RssSample {
+                current_kb: 1024,
+                peak_kb: 1024,
+            },
+            RssSample {
+                current_kb: 3072,
+                peak_kb: 4096,
+            },
+        );
+        assert_eq!(s, "  ── RAM Δ +2.00 MiB peak 4.00 MiB");
+    }
+
+    #[test]
+    fn test_format_rss_column() {
+        let s = format_rss_column(
+            RssSample {
+                current_kb: 1024,
+                peak_kb: 1024,
+            },
+            RssSample {
+                current_kb: 3072,
+                peak_kb: 4096,
+            },
+        );
+        assert_eq!(s, "RAM Δ +2.00 MiB peak 4.00 MiB");
+    }
+
 
     #[test]
     fn test_format_duration() {
