@@ -2,10 +2,26 @@ use once_cell::sync::OnceCell;
 use rustc_hash::FxHashMap;
 use std::{
     cmp::Ordering,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
     time::Instant,
 };
 use terminal_size::{Width, terminal_size};
+
+static STREAMING: AtomicBool = AtomicBool::new(false);
+static STREAM_FIRST: AtomicBool = AtomicBool::new(true);
+
+/// Toggle streaming mode. When enabled, every `clock(tag)` call that
+/// completes a run prints `[cronos] <tag>: <duration>` to stderr, in
+/// addition to the buffered timeline that [`print`] dumps at the end.
+pub fn set_streaming(enabled: bool) {
+    STREAMING.store(enabled, AtomicOrdering::Relaxed);
+    if enabled {
+        STREAM_FIRST.store(true, AtomicOrdering::Relaxed);
+    }
+}
 
 enum Run {
     Started(Instant),
@@ -67,7 +83,18 @@ pub fn clock(tag: impl AsRef<str>) {
     if let Some(run) = experiment.runs.get_mut(tag) {
         match run {
             Run::Finished(..) => panic!("{tag} is already finished."),
-            Run::Started(start) => *run = Run::Finished(*start, now),
+            Run::Started(start) => {
+                let duration_ns = (now - *start).as_nanos();
+                *run = Run::Finished(*start, now);
+                if STREAMING.load(AtomicOrdering::Relaxed) {
+                    let prefix = if STREAM_FIRST.swap(false, AtomicOrdering::Relaxed) {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    eprintln!("{prefix}[cronos] {tag}: {}", format_duration(duration_ns));
+                }
+            }
         }
     } else {
         experiment.runs.insert(tag.to_string(), Run::Started(now));
