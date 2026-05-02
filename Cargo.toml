@@ -8,7 +8,14 @@ rust-version = "1.85"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[lib]
+crate-type = ["lib", "staticlib"]
+
+[features]
+lean-ffi = ["dep:lean-ffi"]
+
 [dependencies]
+lean-ffi = { git = "https://github.com/argumentcomputer/lean-ffi", rev = "cc98ebf67bf453ac3827cb767f78b13ea674dd6a", optional = true }
 once_cell = "1"
 rustc-hash = "2"
 terminal_size = "0.4"

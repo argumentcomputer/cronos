@@ -1,3 +1,6 @@
+#[cfg(feature = "lean-ffi")]
+mod lean_ffi;
+
 use once_cell::sync::OnceCell;
 use rustc_hash::FxHashMap;
 use std::{
@@ -140,7 +143,9 @@ pub fn clock(tag: impl AsRef<str>) {
             }
         }
     } else {
-        experiment.runs.insert(tag.to_string(), Run::Started(now, rss));
+        experiment
+            .runs
+            .insert(tag.to_string(), Run::Started(now, rss));
     }
 }
 
@@ -388,10 +393,7 @@ fn print_ram_stats(runs: &[RunStats<'_>], biggest_tag_len: usize, max_peak_kb: u
     for run in runs {
         let (delta, peak) = if run.tag.is_empty() {
             // Summary row: no per-stage delta, just the run-wide peak.
-            (
-                String::new(),
-                format!("peak {}", format_bytes(max_peak_kb)),
-            )
+            (String::new(), format!("peak {}", format_bytes(max_peak_kb)))
         } else {
             (
                 format!(
@@ -491,7 +493,6 @@ mod tests {
         );
         assert_eq!(s, "RAM Δ +2.00 MiB peak 4.00 MiB");
     }
-
 
     #[test]
     fn test_format_duration() {
